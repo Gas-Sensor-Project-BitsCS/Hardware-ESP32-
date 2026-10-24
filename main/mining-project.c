@@ -18,6 +18,7 @@
 #include "http_client.h"
 #include "dht11.h"
 #include "lcd.h"
+#include "sensor_data.h"
 
 static const char *TAG = "MQ2";
 
@@ -60,6 +61,30 @@ static const char *TAG = "MQ2";
 
 #define GAS_THRESHOLD_PPM_ON      250.0f   // trigger alert above this
 #define GAS_THRESHOLD_PPM_OFF     200.0f   // clear alert below this (hysteresis)
+
+/* -------------------- Task config -------------------- */
+// Application tasks run on core 1; Wi-Fi and lwIP run on core 0 by default,
+// so this keeps network activity away from the timing-sensitive DHT11 read.
+#define APP_CORE                 1
+
+#define SENSOR_TASK_PRIO         5
+#define HTTP_TASK_PRIO           3
+#define DHT_TASK_PRIO            4
+#define FLAME_TASK_PRIO          2
+#define DISPLAY_TASK_PRIO        2
+
+#define SENSOR_TASK_STACK        4096
+#define HTTP_TASK_STACK          8192
+#define DHT_TASK_STACK           3072
+#define FLAME_TASK_STACK         3072
+#define DISPLAY_TASK_STACK       3072
+
+#define SENSOR_PERIOD_MS         500
+#define SENSOR_LOG_EVERY_N       4       // log every 4th reading (~2 s)
+#define DHT_PERIOD_MS            2000
+#define HTTP_PERIOD_MS           2000
+#define FLAME_PERIOD_MS          2000
+#define DISPLAY_PERIOD_MS        500
 
 /* -------------------- NVS Config (Ro persistence, Phase 3) -------------------- */
 #define NVS_NAMESPACE   "mq2_cal"
@@ -264,6 +289,108 @@ static void alert_gpio_init(void){
     gpio_set_level(BUZZER_GPIO, 0);
 }
 
+/* -------------------- Tasks -------------------- */
+
+// Safety path: reads the gas sensor and drives the LED/buzzer directly.
+// Nothing in this task may block on network, LCD or DHT11.
+static void sensor_task(void *arg){
+    TickType_t last_wake = xTaskGetTickCount();
+    int log_count = 0;
+
+    while(1){
+        float v_aout = read_aout_voltage();
+        float rs = compute_rs(v_aout);
+        float ratio = rs / Ro;
+        float smoke_ppm = compute_ppm(ratio, SMOKE_A, SMOKE_B);
+
+        update_alert(smoke_ppm);
+        sensor_data_set_gas(smoke_ppm, alert_active);
+
+        if(++log_count >= SENSOR_LOG_EVERY_N){
+            log_count = 0;
+            ESP_LOGI(TAG, "AOUT:%.3fV Rs:%.2fk Ro:%.2fk Rs/Ro:%.2f | Smoke:%.1f ppm",
+                     v_aout, rs, Ro, ratio, smoke_ppm);
+        }
+
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(SENSOR_PERIOD_MS));
+    }
+}
+
+static void dht_task(void *arg){
+    float last_temp = 0.0f;
+    float last_humidity = 0.0f;
+
+    while(1){
+        DHT11_Data_t dht_data;
+        DHT11_Status_t dht_status = DHT11_ReadData(&dht_data);
+
+        if (dht_status != DHT11_OK) {
+            ESP_LOGW(TAG, "DHT11 read failed (status=%d), retrying once", dht_status);
+            vTaskDelay(pdMS_TO_TICKS(50));   // brief pause lets the line settle before retry
+            dht_status = DHT11_ReadData(&dht_data);
+        }
+
+        if (dht_status == DHT11_OK) {
+            last_temp = (float)dht_data.temperature;
+            last_humidity = (float)dht_data.humidity;
+        } else {
+            ESP_LOGW(TAG, "DHT11 read failed (status=%d), keeping last known values", dht_status);
+        }
+
+        sensor_data_set_dht(last_temp, last_humidity);
+        vTaskDelay(pdMS_TO_TICKS(DHT_PERIOD_MS));
+    }
+}
+
+static void flame_task(void *arg){
+    while(1){
+        int fmin = 3300, fmax = 0;
+
+        for (int i = 0; i < 64; i++) {
+            int mv = read_flame_mv();
+            if (mv < fmin) fmin = mv;
+            if (mv > fmax) fmax = mv;
+            vTaskDelay(pdMS_TO_TICKS(10));   // ~100 Hz sampling
+        }
+
+        ESP_LOGI(TAG, "Flame: min=%d max=%d p2p=%d mV", fmin, fmax, fmax - fmin);
+        sensor_data_set_flame(fmax - fmin);
+
+        vTaskDelay(pdMS_TO_TICKS(FLAME_PERIOD_MS));
+    }
+}
+
+static void http_task(void *arg){
+    while(1){
+        reading_t r;
+        sensor_data_get(&r);
+
+        esp_err_t send_err = send_sensor_reading(r.smoke_ppm, r.temperature_c, r.humidity_pct);
+        if (send_err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to send reading to server");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(HTTP_PERIOD_MS));
+    }
+}
+
+// Only task that talks to the LCD once the system is running.
+static void display_task(void *arg){
+    while(1){
+        reading_t r;
+        sensor_data_get(&r);
+
+        char l0[17], l1[17];
+        snprintf(l0, sizeof(l0), "Smoke:%7.1fppm", r.smoke_ppm);
+        snprintf(l1, sizeof(l1), "T:%2.0fC H:%2.0f%% %-4s", r.temperature_c, r.humidity_pct,
+                 r.alert_active ? "ALRT" : "OK");
+        lcd_line(0, l0);
+        lcd_line(1, l1);
+
+        vTaskDelay(pdMS_TO_TICKS(DISPLAY_PERIOD_MS));
+    }
+}
+
 /* -------------------- Main -------------------- */
 
 void app_main(void)
@@ -274,7 +401,8 @@ void app_main(void)
     i2c_bus_init();
     
     //LCD Display
-    if (LCD_Init(i2c_bus) == LCD_OK) {
+    bool lcd_ok = (LCD_Init(i2c_bus) == LCD_OK);
+    if (lcd_ok) {
         lcd_line(0, "IOTronics Gas");
         lcd_line(1, "Starting...");
     } else {
@@ -282,15 +410,12 @@ void app_main(void)
     }
 
     for (int i = 0; i < 3; i++) {
-    LCD_Backlight(0);
-    vTaskDelay(pdMS_TO_TICKS(400));
-    LCD_Backlight(1);
-    vTaskDelay(pdMS_TO_TICKS(400));
-}
+        LCD_Backlight(0);
+        vTaskDelay(pdMS_TO_TICKS(400));
+        LCD_Backlight(1);
+        vTaskDelay(pdMS_TO_TICKS(400));
+    }
 
-    
-    float last_known_temp = 0.00;
-    float last_known_humidity = 0.00;
     // Connect to Wi-Fi before we do anything that needs the network.
     // This blocks until connected (or gives up after a few retries).
     if (wifi_connect_init() != ESP_OK) {
@@ -317,71 +442,18 @@ void app_main(void)
         save_ro_to_nvs(Ro);
     }
 
-    print_memory_usage();   
+    print_memory_usage();
 
-    while(1){
-        float v_aout = read_aout_voltage();
-        float rs = compute_rs(v_aout);
-        float ratio = rs / Ro;
+    // Ro is written only above this line. Once the tasks start, sensor_task
+    // is the only reader, so Ro needs no lock until runtime recalibration exists.
+    sensor_data_init();
 
-        float smoke_ppm = compute_ppm(ratio, SMOKE_A, SMOKE_B);
+    xTaskCreatePinnedToCore(sensor_task, "sensor", SENSOR_TASK_STACK, NULL, SENSOR_TASK_PRIO, NULL, APP_CORE);
+    xTaskCreatePinnedToCore(dht_task,    "dht",    DHT_TASK_STACK,    NULL, DHT_TASK_PRIO,    NULL, APP_CORE);
+    xTaskCreatePinnedToCore(flame_task,  "flame",  FLAME_TASK_STACK,  NULL, FLAME_TASK_PRIO,  NULL, APP_CORE);
+    xTaskCreatePinnedToCore(http_task,   "http",   HTTP_TASK_STACK,   NULL, HTTP_TASK_PRIO,   NULL, APP_CORE);
 
-        update_alert(smoke_ppm);
-
-        // Send this reading to the backend. Temperature/humidity are dummy
-        // values until that sensor is wired up.
-        DHT11_Data_t dht_data;
-
-        float temperature_c = last_known_temp;
-        float humidity_pct = last_known_humidity;
-        
-        DHT11_Status_t dht_status = DHT11_ReadData(&dht_data);
-
-        if (dht_status != DHT11_OK) {
-             ESP_LOGW(TAG, "DHT11 read failed (status=%d), retrying once", dht_status);
-            vTaskDelay(pdMS_TO_TICKS(50));   // brief pause lets the line settle before retry
-            dht_status = DHT11_ReadData(&dht_data);
-        }
-
-        if (dht_status == DHT11_OK) {
-            temperature_c = (float)dht_data.temperature;
-            humidity_pct = (float)dht_data.humidity;
-
-            last_known_temp = (float)dht_data.temperature;
-            last_known_humidity  = (float)dht_data.humidity;
-        } else {
-            ESP_LOGW(TAG, "DHT11 read failed (status=%d), sending last known dummy values", dht_status);
-        }
-
-        char l0[17], l1[17];
-        snprintf(l0, sizeof(l0), "Smoke:%7.1fppm", smoke_ppm);
-        snprintf(l1, sizeof(l1), "T:%2.0fC H:%2.0f%% %-4s", temperature_c, humidity_pct,
-                 alert_active ? "ALRT" : "OK");
-        lcd_line(0, l0);
-        lcd_line(1, l1);
-
-        // Single combined line - always prints, gas reading never depends on DHT11 status
-        printf("\nAOUT:%.3fV Rs:%.2fk Ro:%.2fk Rs/Ro:%.2f | Smoke:%.1f ppm | Temp:%.1fC Hum:%.1f%%\n",
-            v_aout, rs, Ro, ratio, smoke_ppm, temperature_c, humidity_pct);
-
-        // ESP_LOGI(TAG, "Flame sensor: %d mV", read_flame_mv());
-
-        int fmin = 3300, fmax = 0;
-        
-        for (int i = 0; i < 64; i++) {
-            int mv = read_flame_mv();
-            if (mv < fmin) fmin = mv;
-            if (mv > fmax) fmax = mv;
-            vTaskDelay(pdMS_TO_TICKS(10));   // ~100 Hz sampling
-        }
-        
-        ESP_LOGI(TAG, "Flame: min=%d max=%d p2p=%d mV", fmin, fmax, fmax - fmin);
-
-        esp_err_t send_err = send_sensor_reading(smoke_ppm, temperature_c, humidity_pct);
-        if (send_err != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to send reading to server");
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(2000));
+    if (lcd_ok) {
+        xTaskCreatePinnedToCore(display_task, "display", DISPLAY_TASK_STACK, NULL, DISPLAY_TASK_PRIO, NULL, APP_CORE);
     }
 }

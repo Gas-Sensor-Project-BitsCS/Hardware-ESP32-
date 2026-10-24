@@ -4,11 +4,13 @@ idf_component_register(SRCS
                         "http_client/http_client.c"
                         "dht11/dht11.c"
                         "lcd/lcd.c"
+                        "sensor_data/sensor_data.c"
                     INCLUDE_DIRS "."
                                  "wifi_connect"
                                  "http_client"
                                  "dht11"
                                  "lcd"
+                                 "sensor_data"
                     REQUIRES
                         esp_adc
                         esp_wifi
