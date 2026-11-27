@@ -25,15 +25,13 @@ endmenu
 
 menu "Mining Project Configuration"
 
-    config MQ2_LOAD_RO_FROM_NVS
-        bool "Load MQ-2 Ro calibration from NVS on boot"
-        default y
+    config MQ2_RO_BUTTON_WINDOW_S
+        int "Seconds to wait for the boot button (press = use saved Ro)"
+        default 10
+        range 3 60
         help
-            If enabled, the firmware loads a previously saved Ro calibration
-            value from NVS on startup and skips the warmup/calibration routine.
-            Disable this to force a fresh clean-air calibration on every boot
-            (e.g. after moving the sensor to a new location, or if you suspect
-            drift). Even when disabled, a fresh calibration is still saved to
-            NVS afterward, so re-enabling this later picks up the latest value.
+            After power-on the device waits this long for a button press.
+            Pressed: load the saved Ro from NVS. Not pressed: run a fresh
+            warmup and calibration.
 
  endmenu

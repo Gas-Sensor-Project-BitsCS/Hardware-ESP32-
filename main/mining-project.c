@@ -62,6 +62,13 @@ static const char *TAG = "MQ2";
 #define GAS_THRESHOLD_PPM_ON      250.0f   // trigger alert above this
 #define GAS_THRESHOLD_PPM_OFF     200.0f   // clear alert below this (hysteresis)
 
+
+/* -------------------- NVS Storage Button -------------------- */
+#define BOOT_BTN_GPIO            GPIO_NUM_18
+#define BOOT_BTN_WINDOW_MS       (CONFIG_MQ2_RO_BUTTON_WINDOW_S * 1000)
+#define BTN_POLL_MS              10
+#define BTN_DEBOUNCE_SAMPLES     5
+
 /* -------------------- Task config -------------------- */
 // Application tasks run on core 1; Wi-Fi and lwIP run on core 0 by default,
 // so this keeps network activity away from the timing-sensitive DHT11 read.
@@ -85,6 +92,7 @@ static const char *TAG = "MQ2";
 #define HTTP_PERIOD_MS           2000
 #define FLAME_PERIOD_MS          2000
 #define DISPLAY_PERIOD_MS        500
+
 
 /* -------------------- NVS Config (Ro persistence, Phase 3) -------------------- */
 #define NVS_NAMESPACE   "mq2_cal"
@@ -289,6 +297,47 @@ static void alert_gpio_init(void){
     gpio_set_level(BUZZER_GPIO, 0);
 }
 
+/* -------------------- NVS Storage Button Setup -------------------- */
+
+static void boot_button_init(void){
+    gpio_config_t io_conf = {
+        .pin_bit_mask = 1ULL << BOOT_BTN_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+}
+
+static bool wait_for_button_press(uint32_t timeout_ms){
+    TickType_t start = xTaskGetTickCount();
+    int stable = 0;
+    int last_shown = -1;
+
+    while(1){
+        uint32_t elapsed_ms = (xTaskGetTickCount() - start) * portTICK_PERIOD_MS;
+        if(elapsed_ms >= timeout_ms) return false;
+
+        if(gpio_get_level(BOOT_BTN_GPIO) == 0){
+            if(++stable >= BTN_DEBOUNCE_SAMPLES) return true;
+        }else{
+            stable = 0;
+        }
+
+        int remaining_s = (timeout_ms - elapsed_ms + 999) / 1000;
+        if(remaining_s != last_shown){
+            last_shown = remaining_s;
+            char l1[32];
+            snprintf(l1, sizeof(l1), "Press btn: %2ds", remaining_s);
+            lcd_line(0, "Use saved Ro?");
+            lcd_line(1, l1);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(BTN_POLL_MS));
+    }
+}
+
 /* -------------------- Tasks -------------------- */
 
 // Safety path: reads the gas sensor and drives the LED/buzzer directly.
@@ -416,6 +465,15 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(400));
     }
 
+    boot_button_init();
+    bool use_saved_ro = wait_for_button_press(BOOT_BTN_WINDOW_MS);
+    if(use_saved_ro){
+        ESP_LOGI(TAG, "Button pressed: using saved Ro if available");
+    }else{
+        ESP_LOGI(TAG, "No button press: fresh calibration");
+    }
+    // ESP_LOGI(TAG, use_saved_ro ? "Button pressed: using saved Ro if available" : "No button press: fresh calibration");
+
     // Connect to Wi-Fi before we do anything that needs the network.
     // This blocks until connected (or gives up after a few retries).
     if (wifi_connect_init() != ESP_OK) {
@@ -424,19 +482,19 @@ void app_main(void)
 
     bool ro_loaded = false;
 
-    #if CONFIG_MQ2_LOAD_RO_FROM_NVS
-    if (load_ro_from_nvs(&Ro) == ESP_OK) {
-        ro_loaded = true;
-        ESP_LOGI(TAG, "Loaded saved Ro = %.2f kOhm from NVS, skipping calibration", Ro);
-    } else {
-        ESP_LOGI(TAG, "NVS calibration enabled but no saved value found yet");
+    if (use_saved_ro) {
+        if (load_ro_from_nvs(&Ro) == ESP_OK && isfinite(Ro) && Ro > 0.0f) {
+            ro_loaded = true;
+            ESP_LOGI(TAG, "Loaded saved Ro = %.2f kOhm from NVS, skipping calibration", Ro);
+        } else {
+            ESP_LOGW(TAG, "No valid saved Ro in NVS, running fresh calibration instead");
+        }
     }
-    #else
-    ESP_LOGI(TAG, "NVS calibration disabled in menuconfig, forcing fresh calibration");
-    #endif
 
     if (!ro_loaded) {
         ESP_LOGI(TAG, "Warming up (%d s)... keep sensor in clean air.", WARMUP_MS / 1000);
+        lcd_line(0, "Warming up...");
+        lcd_line(1, "Keep in clean air");
         vTaskDelay(pdMS_TO_TICKS(WARMUP_MS));
         calibrate_ro();
         save_ro_to_nvs(Ro);
